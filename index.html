@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Ukur Lintasan">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="theme-color" content="#0b0f14">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Ukur Lintasan</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#0b0f14;color:#eef4f8;font:15px -apple-system,system-ui,sans-serif;
+padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom))}
+main{max-width:440px;margin:auto}
+.warn{color:#ffd166;font-size:13px}
+#speed{font-size:120px;font-weight:800;text-align:center;line-height:1;font-variant-numeric:tabular-nums}
+.unit{text-align:center;color:#35e0e0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}
+.box{background:#151d27;border-radius:10px;padding:12px}
+.box small{display:block;color:#92a4b5}
+.box b{font-size:26px;font-variant-numeric:tabular-nums}
+canvas{width:100%;height:160px;background:#151d27;border-radius:10px}
+button{width:100%;padding:16px;border:0;border-radius:10px;font-size:17px;font-weight:700;margin-top:10px;background:#35e0e0;color:#062024}
+#reset{background:#26313e;color:#eef4f8}
+#status{min-height:2.6em;font-size:13px;color:#92a4b5}
+html{background:#0b0f14}
+body{min-height:100vh;min-height:100dvh;box-sizing:border-box}
+button{touch-action:manipulation;-webkit-user-select:none;user-select:none}
+#gate{max-width:340px;margin:auto;padding-top:18vh}
+#gate input{width:100%;box-sizing:border-box;padding:14px;margin-top:10px;font-size:17px;border-radius:10px;border:1px solid #2b3846;background:#151d27;color:#eef4f8}
+.ghost{background:#26313e;color:#eef4f8}
+</style></head><body><form id="gate">
+<h2>Ukur Lintasan</h2>
+<p id="gmsg"></p>
+<input id="pw" type="password" placeholder="Kata sandi" aria-label="Kata sandi" autocomplete="off">
+<input id="pw2" type="password" placeholder="Ulangi kata sandi" aria-label="Ulangi kata sandi" autocomplete="off" hidden>
+<button id="enter">Masuk</button>
+<button type="button" id="forgot" class="ghost">Lupa kata sandi</button>
+</form>
+<main hidden>
+<h2>Ukur Lintasan</h2>
+<p class="warn">Hanya untuk sirkuit atau lintasan tertutup resmi. Jangan lihat atau sentuh HP saat berkendara. Hasil adalah perkiraan. Biarkan layar tetap menyala selama pengukuran.</p>
+<div id="speed">--</div><div class="unit">km/jam</div>
+<div class="grid">
+<div class="box"><small>Kecepatan maksimum</small><b id="max">--</b></div>
+<div class="box"><small>0–60 km/jam (detik)</small><b id="timer">--</b></div>
+<div class="box"><small>Akurasi posisi</small><b id="acc">--</b></div>
+<div class="box"><small>Jeda data (detik)</small><b id="gap">--</b></div>
+</div>
+<div class="box" style="margin-bottom:12px"><small>Timer jarak (perkiraan GPS, 402 m = 402,336 m)</small><div id="splits" style="line-height:1.9;font-variant-numeric:tabular-nums"></div></div>
+<canvas id="chart" width="800" height="320" aria-label="Grafik kecepatan"></canvas>
+<div style="font-size:12px;color:#92a4b5">Grafik kecepatan, 120 detik terakhir</div>
+<p id="status">Ketuk Mulai 2x saat motor diam, lalu izinkan akses lokasi.</p>
+<button id="start">Mulai (ketuk 2x)</button>
+<button id="reset">Reset</button>
+<button id="full" class="ghost">Layar penuh</button>
+<button id="lockbtn" class="ghost">Kunci</button>
+<p id="offline" style="font-size:12px;color:#92a4b5">Mode offline belum siap. Buka sekali dengan internet.</p>
+<h3>Histori</h3>
+<p id="hnote" style="font-size:12px;color:#92a4b5">Tersimpan di browser ini, maksimal 50 sesi.</p>
+<div id="history"></div>
+<button id="wipe" style="background:#26313e;color:#ff8f8f">Hapus semua histori</button>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+// 60 ft = 18,288 m; 402 m = seperempat mil
+const MARKS = [['60 ft',18.288],['100 m',100],['201 m',201.168],['402 m',402.336],['500 m',500]];
+let splits = {}, dist = 0;
+const splitText = o => MARKS.filter(m => o[m[0]]).map(m => m[0] + ': ≈' + o[m[0]].s.toFixed(1) + ' dtk');
+function showSplits(){
+  $('splits').replaceChildren(...MARKS.map(([n]) => {
+    const d = document.createElement('div'), r = splits[n];
+    d.textContent = n + ': ' + (r ? '≈' + r.s.toFixed(1) + ' dtk · ' + Math.round(r.v) + ' km/jam' : '--');
+    return d;
+  }));
+}
+let watch = null, lock = null, prev, max, armed, t0, result, data;
+
+const KEY = 'ukur-histori';
+let runs = [], runId = null, sure = false;
+try { const x = JSON.parse(localStorage.getItem(KEY)); if (Array.isArray(x)) runs = x; } catch(e) {}
+
+function store(){
+  try { localStorage.setItem(KEY, JSON.stringify(runs)); }
+  catch(e) { $('hnote').textContent = 'Histori gagal disimpan di browser ini. Screenshot hasilnya.'; }
+}
+function showHistory(){
+  $('history').replaceChildren(...runs.map(r => {
+    const d = document.createElement('div');
+    d.className = 'box'; d.style.marginBottom = '8px';
+    d.textContent = new Date(r.id).toLocaleString('id-ID') + ' · Maks ' + Number(r.max).toFixed(1) +
+      ' km/jam · 0–60: ' + (r.result == null ? '--' : '≈' + Number(r.result).toFixed(1) + ' dtk') + splitText(r.splits || {}).map(x => ' · ' + x).join('');
+    return d;
+  }));
+  if (!runs.length) $('history').textContent = 'Belum ada histori.';
+}
+// satu sesi (dari mulai bergerak sampai Reset) = satu baris, diperbarui langsung
+function saveRun(){
+  if (max < 5 && result === null && !Object.keys(splits).length) return;
+  if (runId === null) { runId = Date.now(); runs.unshift({id:runId}); runs.length = Math.min(runs.length, 50); }
+  const r = runs.find(x => x.id === runId);
+  const count = Object.keys(splits).length;
+  if (!r || (r.max === max && r.result === result && Object.keys(r.splits || {}).length === count)) return;
+  r.splits = {...splits};
+  r.max = max; r.result = result;
+  store(); showHistory();
+}
+
+function clearRun(){
+  runId = null; splits = {}; dist = 0; showSplits();
+  prev = null; max = 0; armed = false; t0 = null; result = null; data = [];
+  ['speed','max','timer','acc','gap'].forEach(i => $(i).textContent = '--');
+  draw();
+}
+function say(s){ $('status').textContent = s; }
+
+function onPos(p){
+  const t = p.timestamp / 1000, a = p.coords.accuracy, s = p.coords.speed;
+  $('acc').textContent = '±' + Math.round(a) + ' m';
+  const gap = prev ? t - prev.t : null;
+  if (gap !== null && gap <= 0) return;
+  if (gap !== null) $('gap').textContent = gap.toFixed(1);
+  if (s === null || s < 0 || a > 20) {
+    $('speed').textContent = '--';
+    prev = null; armed = false; t0 = null;
+    say('Sinyal belum cukup baik. Tunggu di area terbuka, motor diam.');
+    return;
+  }
+  const v = s * 3.6;
+  $('speed').textContent = Math.round(v);
+  const steady = prev && gap < 2.5;
+  if (!steady) { armed = false; t0 = null; }
+  // dua data berurutan, supaya satu lonjakan tidak jadi rekor
+  if (steady) {
+    max = Math.max(max, Math.min(v, prev.v));
+    $('max').textContent = max.toFixed(1);
+  }
+  const done = () => result !== null || Object.keys(splits).length > 0;
+  if (!done()) {
+    if (v < 2) { armed = true; t0 = null; say('Siap. Timer mulai otomatis saat bergerak.'); }
+    else if (armed && steady && t0 === null && prev.v < 2) { t0 = prev.t; dist = 0; armed = false; say('Mengukur...'); }
+  }
+  if (t0 !== null && steady && v >= 2) {
+    if (result === null && v >= 60 && prev.v < 60) {
+      result = prev.t + (60 - prev.v) / (v - prev.v) * gap - t0;
+      $('timer').textContent = '≈' + result.toFixed(1);
+    }
+    // jarak = integral kecepatan, dengan percepatan dianggap tetap di antara dua data
+    const v0 = prev.v / 3.6, v1 = v / 3.6, acc = (v1 - v0) / gap;
+    const next = dist + (v0 + v1) / 2 * gap;
+    MARKS.forEach(([n, m]) => {
+      if (splits[n] || next < m) return;
+      const need = m - dist, vm = Math.sqrt(Math.max(0, v0 * v0 + 2 * acc * need));
+      splits[n] = {s: prev.t + 2 * need / (v0 + vm) - t0, v: vm * 3.6};
+    });
+    dist = next; showSplits();
+    if (splits['500 m']) { t0 = null; say('500 m selesai. Lihat hasil setelah berhenti. Reset untuk mengulang.'); }
+  } else if (t0 !== null && v < 2) t0 = null;
+  if (result === null) $('timer').textContent = t0 !== null ? (t - t0).toFixed(0) + '…' : '--';
+  if (done() && t0 === null && !splits['500 m']) say('Pengukuran terhenti. Tekan Reset untuk mengulang.');
+  prev = {t, v};
+  saveRun();
+  data.push({t, v});
+  while (data.length && t - data[0].t > 120) data.shift();
+  draw();
+}
+
+function draw(){
+  const c = $('chart'), g = c.getContext('2d');
+  g.clearRect(0,0,c.width,c.height);
+  const top = Math.max(60, Math.ceil(Math.max(0, ...data.map(d => d.v)) / 20) * 20);
+  g.font = '22px sans-serif'; g.fillStyle = '#92a4b5'; g.strokeStyle = '#2b3846'; g.lineWidth = 1;
+  [0, .5, 1].forEach(f => {
+    const y = 290 - f * 260;
+    g.beginPath(); g.moveTo(60,y); g.lineTo(790,y); g.stroke();
+    g.fillText(Math.round(top*f), 8, y+7);
+  });
+  if (!data.length) return;
+  g.strokeStyle = '#35e0e0'; g.lineWidth = 4; g.beginPath();
+  data.forEach((d,i) => {
+    const x = 60 + (d.t - data[0].t) / 120 * 730, y = 290 - d.v / top * 260;
+    i && d.t - data[i-1].t < 2.5 ? g.lineTo(x,y) : g.moveTo(x,y);
+  });
+  g.stroke();
+}
+
+async function wake(){
+  try { lock = await navigator.wakeLock.request('screen'); } catch(e) {}
+}
+function stop(msg){
+  if (watch !== null) navigator.geolocation.clearWatch(watch);
+  watch = null; prev = null; armed = false; t0 = null;
+  if (lock) lock.release().catch(()=>{});
+  $('start').textContent = 'Mulai (ketuk 2x)'; say(msg);
+}
+function toggle(){
+  if (watch !== null) return stop('Berhenti.');
+  if (!navigator.geolocation || !window.isSecureContext) return say('GPS perlu halaman HTTPS.');
+  say('Mencari sinyal GPS...');
+  $('start').textContent = 'Berhenti (ketuk 2x)';
+  watch = navigator.geolocation.watchPosition(onPos, e => {
+    if (e.code === 1) stop('Akses lokasi ditolak. Cek izin lokasi untuk Safari.');
+    else say('Lokasi belum terbaca. Coba di area terbuka.');
+  }, {enableHighAccuracy:true, maximumAge:0, timeout:15000});
+  wake();
+}
+// dua ketukan dalam 0,6 detik
+let lastTap = 0;
+$('start').onclick = () => {
+  const now = Date.now();
+  if (now - lastTap < 600) { lastTap = 0; toggle(); }
+  else { lastTap = now; say('Ketuk sekali lagi.'); }
+};
+$('reset').onclick = () => { clearRun(); say('Direset. Diamkan motor sampai muncul "Siap".'); };
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && watch !== null) wake();
+});
+$('wipe').onclick = () => {
+  if (!sure) {
+    sure = true; $('wipe').textContent = 'Ketuk lagi untuk menghapus';
+    setTimeout(() => { sure = false; $('wipe').textContent = 'Hapus semua histori'; }, 4000);
+    return;
+  }
+  sure = false; $('wipe').textContent = 'Hapus semua histori';
+  runs = []; runId = null; store(); showHistory();
+};
+clearRun();
+showHistory();
+
+const PKEY = 'ukur-sandi';
+let saved = null;
+try { saved = JSON.parse(localStorage.getItem(PKEY)); } catch(e) {}
+function gateView(){
+  $('pw').value = $('pw2').value = '';
+  $('pw2').hidden = !!saved; $('forgot').hidden = !saved;
+  $('gmsg').textContent = saved ? 'Masukkan kata sandi.' : 'Buat kata sandi, minimal 4 karakter.';
+}
+async function hash(text){
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2,'0')).join('');
+}
+function unlock(yes){ $('gate').hidden = yes; document.querySelector('main').hidden = !yes; }
+$('gate').onsubmit = async e => {
+  e.preventDefault();
+  if (!window.isSecureContext) return $('gmsg').textContent = 'Halaman harus dibuka lewat HTTPS.';
+  const pw = $('pw').value;
+  if (!saved) {
+    if (pw.length < 4) return $('gmsg').textContent = 'Minimal 4 karakter.';
+    if (pw !== $('pw2').value) return $('gmsg').textContent = 'Kata sandi tidak sama.';
+    const salt = String(crypto.getRandomValues(new Uint32Array(1))[0]);
+    saved = {salt, h: await hash(salt + pw)};
+    try { localStorage.setItem(PKEY, JSON.stringify(saved)); } catch(e) {}
+  } else if (await hash(saved.salt + pw) !== saved.h) return $('gmsg').textContent = 'Kata sandi salah.';
+  gateView(); unlock(true);
+};
+let forgetSure = false;
+$('forgot').onclick = () => {
+  if (!forgetSure) { forgetSure = true; return $('gmsg').textContent = 'Reset sandi juga MENGHAPUS histori. Ketuk lagi untuk lanjut.'; }
+  forgetSure = false; saved = null; runs = [];
+  try { localStorage.removeItem(PKEY); localStorage.removeItem(KEY); } catch(e) {}
+  clearRun(); showHistory(); gateView();
+};
+$('lockbtn').onclick = () => {
+  if (watch !== null) stop('Berhenti.');
+  gateView(); unlock(false);
+};
+gateView();
+
+const root = document.documentElement;
+const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+if (standalone) $('full').hidden = true;
+$('full').onclick = () => {
+  const help = () => say('Untuk layar penuh: Bagikan → Tambah ke Layar Utama, lalu buka dari ikonnya.');
+  if (document.fullscreenElement) return document.exitFullscreen();
+  if (root.requestFullscreen) root.requestFullscreen().catch(help); else help();
+};
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js')
+    .then(() => navigator.serviceWorker.ready)
+    .then(() => $('offline').textContent = 'Siap dipakai offline.')
+    .catch(() => $('offline').textContent = 'Mode offline gagal disiapkan.');
+}
+</script></body></html>
